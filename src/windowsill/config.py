@@ -83,6 +83,12 @@ DEFAULTS: dict[str, Any] = {
         "lead": "30m",
         "min_pct_free": 20,
         "deadline_margin": "20m",
+        # `min_run` is a floor under any lead, fixed or rate: a job goes on
+        # the last tick that still leaves it at least this long before the
+        # reset, i.e. once the next tick would leave it less. `tick` is the
+        # gap between ticks (the cron line in the README). 0 means no floor.
+        "min_run": "0m",
+        "tick": "15m",
     },
     "safety": {
         # design/decisions/allowed-tools-is-additive.md: `--allowed-tools` was

@@ -53,6 +53,7 @@ def add_job(
     warm: bool = False,
     warm_lead: str | None = None,
     warmed_by: int | None = None,
+    wrapping_up: bool = False,
 ) -> int:
     return db.insert_job(
         conn,
@@ -75,6 +76,7 @@ def add_job(
         warm=warm,
         warm_lead=warm_lead,
         warmed_by=warmed_by,
+        wrapping_up=wrapping_up,
     )
 
 
@@ -1301,6 +1303,50 @@ def test_a_rate_lead_can_come_from_config(tmp_path: Path) -> None:
     )
 
     assert result.dispatched == [job_id]  # 70 free -> 70 minutes, reset in 60
+
+
+def test_min_run_goes_on_the_last_tick_that_leaves_that_long(tmp_path: Path) -> None:
+    """95% used at 2%/min is a 2.5-minute lead. With `min_run` 15m and ticks
+    15m apart, a reset 25 minutes away goes now (the next tick would leave
+    10), and one 35 minutes away waits (the next tick still leaves 20)."""
+    config = {"queue": {"max_parallel": 1}, "warm": {"min_run": "15m", "min_pct_free": 0}}
+    conn = make_db(tmp_path)
+    job_id = add_job(conn, name="nightly", state="ready", warm=True, warm_lead="2%/min")
+
+    early = scheduler.tick(
+        conn, root=tmp_path, config=config, now=NOW, spawn_run=SpawnSpy(),
+        probe=ProbeSpy(open_until="2026-07-21T12:35:00Z", pct_used=95),
+    )
+    assert early.deferred == [job_id]
+    assert warm_events(conn, job_id) == ["waiting for the window tail at 2026-07-21T12:05:00+00:00"]
+
+    late = scheduler.tick(
+        conn, root=tmp_path, config=config, now=NOW, spawn_run=SpawnSpy(),
+        probe=ProbeSpy(open_until="2026-07-21T12:25:00Z", pct_used=95),
+    )
+    assert late.dispatched == [job_id]
+
+
+def test_min_run_does_not_shorten_a_longer_lead() -> None:
+    config = {"warm": {"min_run": "15m"}}
+    assert scheduler.warm_floor_seconds(config) == 30 * 60
+    assert scheduler.warm_floor_seconds({"warm": {"min_run": "15m", "tick": "5m"}}) == 20 * 60
+    assert scheduler.warm_floor_seconds(None) == 0.0  # off by default
+    assert scheduler.warm_floor_seconds({"warm": {"min_run": "soon"}}) == 0.0  # unparseable: no floor, no raise
+
+
+def test_a_wrap_up_skips_the_warm_gate(tmp_path: Path) -> None:
+    """A job --wrap-up-on-limit has swapped its body for goes as soon as the
+    queue is unblocked, not in the next window's tail."""
+    conn = make_db(tmp_path)
+    job_id = add_job(conn, name="nightly", state="ready", warm=True, warm_lead="2%/min", wrapping_up=True)
+
+    result = scheduler.tick(
+        conn, root=tmp_path, config=cfg(1), now=NOW, spawn_run=SpawnSpy(),
+        probe=ProbeSpy(open_until="2026-07-21T16:50:00Z", pct_used=1),
+    )
+
+    assert result.dispatched == [job_id]
 
 
 def test_warm_rate_parsing() -> None:

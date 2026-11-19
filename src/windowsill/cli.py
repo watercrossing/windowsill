@@ -426,8 +426,25 @@ def sub(ctx: click.Context, file, run_now: bool, home: Path | None) -> None:
                 "A --warm job already gets a window of its own -- drop --window fresh."
             )
 
+        if d.wrap_up_on_limit and d.no_resume_on_limit:
+            raise click.ClickException(
+                "--wrap-up-on-limit and --no-resume-on-limit are mutually exclusive: "
+                "each says what a rate-limit requeue runs instead of resuming"
+            )
+
         name = d.name or _default_name(file.name)
         cwd = str(Path(d.cwd).expanduser()) if d.cwd else str(Path.cwd())
+        # Read now, not at the limit: a missing file is a message at submit
+        # rather than a silent fallback to resuming at 03:00.
+        wrapup_body = None
+        if d.wrap_up_on_limit:
+            wrapup_path = Path(cwd) / Path(d.wrap_up_on_limit).expanduser()
+            try:
+                wrapup_body = wrapup_path.read_text()
+            except OSError as exc:
+                raise click.ClickException(f"--wrap-up-on-limit: cannot read {wrapup_path}: {exc}") from exc
+            if not wrapup_body.strip():
+                raise click.ClickException(f"--wrap-up-on-limit: {wrapup_path} is empty")
         log_path = _expand_log(d.log)
         isolate = d.isolate or cfg["safety"]["default_isolate"]
         notify = d.notify or cfg["notify"]["default"]
@@ -461,6 +478,7 @@ def sub(ctx: click.Context, file, run_now: bool, home: Path | None) -> None:
             no_resume_on_limit=d.no_resume_on_limit,
             warm=d.warm,
             warm_lead=d.warm_lead,
+            wrapup_body=wrapup_body,
         )
 
         # job.md -- the verbatim submission. Written here rather than
@@ -690,6 +708,7 @@ def show(ctx: click.Context, identifier: str) -> None:
             is_anchor=bool(job["is_anchor"]),
             prior_runs=runs,
             resume_id=job.get("resume_id"),
+            wrapping_up=bool(job.get("wrapping_up")),
         )
         argv = runner.build_argv(
             job["passthrough"],
@@ -756,6 +775,8 @@ def show(ctx: click.Context, identifier: str) -> None:
         click.echo(f"  timeout: {job['timeout']}")
         click.echo(f"  log: {job['log_path'] or '-'}")
         click.echo(f"  no_resume_on_limit: {bool(job['no_resume_on_limit'])}")
+        wrapup = job.get("wrapup_body")
+        click.echo(f"  wrap_up_on_limit: {'-' if not wrapup else ('swapped in' if job.get('wrapping_up') else 'armed')}")
         click.echo(f"argv: {' '.join(argv)}")
         if transcript_path.exists():
             click.echo(f"transcript: {transcript_path}")

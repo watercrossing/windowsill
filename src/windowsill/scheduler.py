@@ -390,6 +390,33 @@ def warm_lead_seconds(
     return 0.0
 
 
+def _config_seconds(config: Mapping[str, Any] | None, key: str) -> float:
+    """A ``[warm]`` duration in seconds, falling back to the shipped default
+    (and then to 0) rather than raising: this runs inside the dispatch lock."""
+    for candidate in (_setting(config, "warm", key), config_mod.DEFAULTS["warm"][key]):
+        try:
+            seconds = runner.parse_timeout_seconds(str(candidate))
+        except ValueError:
+            continue
+        if seconds is not None:
+            return seconds
+    return 0.0
+
+
+def warm_floor_seconds(config: Mapping[str, Any] | None) -> float:
+    """The shortest lead a warm job gets: ``[warm].min_run`` plus ``[warm].tick``.
+
+    A tick decides "now or wait", and the next chance is a whole tick later.
+    So a job goes on this tick if waiting for the next one would leave it under
+    ``min_run`` before the reset: a run of at least ``min_run`` (and under
+    ``min_run + tick``), never one that misses the tail between two ticks and
+    starts in the next window. With ``min_run`` at 0 (the default) the floor
+    is one tick, which a lead shorter than a tick could otherwise fall through.
+    """
+    min_run = _config_seconds(config, "min_run")
+    return min_run + _config_seconds(config, "tick") if min_run > 0 else 0.0
+
+
 def _log_warm(database: sqlite_utils.Database, job_id: int, now_str: str, detail: str) -> None:
     """Record a warming decision, unless it is the one already recorded.
 
@@ -590,6 +617,7 @@ def warm_gate(
     # it is `None` and falls to the "usage is unknown" defer below.
     lead = warm_lead_seconds(job, config, pct_free=None if pct_used is None else 100 - float(pct_used))
     if lead is not None:
+        lead = max(lead, warm_floor_seconds(config))
         tail_start = _parse_dt(row["reset_at"]) - timedelta(seconds=lead)
         if now_dt < tail_start:
             _warm_defer(database, result, job, now_str, f"waiting for the window tail at {tail_start.isoformat()}")
@@ -763,7 +791,10 @@ def tick(
 
                 policy = job["window_policy"] or "share"
                 is_anchor = bool(job["is_anchor"])
-                warm = bool(job["warm"])
+                # A wrap-up (--wrap-up-on-limit) is a few turns closing off a
+                # run that ran out of window: it goes after the reset, not in
+                # the next window's tail, hours later.
+                warm = bool(job["warm"]) and not job.get("wrapping_up")
 
                 # design/decisions/probes-are-free.md: probe only when the
                 # decision depends on window state, and at most once per tick

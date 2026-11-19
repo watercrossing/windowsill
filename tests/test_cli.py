@@ -223,6 +223,43 @@ def test_sub_now_bypasses_at(tmp_path: Path, runner: CliRunner) -> None:
     assert job["at_time"] is None
 
 
+def test_sub_reads_the_wrap_up_file_relative_to_cwd(tmp_path: Path, runner: CliRunner) -> None:
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    (work / "ops").mkdir(parents=True)
+    (work / "ops" / "wrap-up.md").write_text("close it off\n")
+    job_file = tmp_path / "j.md"
+    job_file.write_text(f"#$ --cwd {work}\n#$ --wrap-up-on-limit ops/wrap-up.md\n\nbody\n")
+
+    result = run(runner, home, "sub", str(job_file))
+
+    assert result.exit_code == 0, result.output
+    job = db.get_job(make_db(home), int(result.output.strip()))
+    assert job["wrapup_body"] == "close it off\n"
+    assert job["wrapping_up"] == 0
+
+
+def test_sub_refuses_a_missing_wrap_up_file(tmp_path: Path, runner: CliRunner) -> None:
+    job_file = tmp_path / "j.md"
+    job_file.write_text(f"#$ --cwd {tmp_path}\n#$ --wrap-up-on-limit nope.md\n\nbody\n")
+
+    result = run(runner, tmp_path / "home", "sub", str(job_file))
+
+    assert result.exit_code != 0
+    assert "--wrap-up-on-limit" in result.output
+
+
+def test_sub_refuses_wrap_up_with_no_resume_on_limit(tmp_path: Path, runner: CliRunner) -> None:
+    (tmp_path / "w.md").write_text("close it off\n")
+    job_file = tmp_path / "j.md"
+    job_file.write_text(f"#$ --cwd {tmp_path}\n#$ --wrap-up-on-limit w.md\n#$ --no-resume-on-limit\n\nbody\n")
+
+    result = run(runner, tmp_path / "home", "sub", str(job_file))
+
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output
+
+
 def test_sub_hold_directive_submits_held(tmp_path: Path, runner: CliRunner) -> None:
     home = tmp_path / "home"
     job_file = tmp_path / "j.md"

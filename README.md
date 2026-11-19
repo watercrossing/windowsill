@@ -174,6 +174,7 @@ That cuts both ways, and `--model` is where it bites: the name is checked by the
 | `--hold` | false | Submit `held`; needs `windowsill release` |
 | `--timeout <dur>` | `4h` | Wall-clock kill |
 | `--no-resume-on-limit` | false | On rate-limit requeue, restart from the original body instead of resuming |
+| `--wrap-up-on-limit <file>` | — | On rate-limit requeue, run this file's text in a fresh conversation instead of resuming, right after the reset. Relative to `--cwd`, read at submit. Excludes `--no-resume-on-limit` |
 
 `--resume` and `--resume-from` are mutually exclusive; both end up as `claude --resume <id>` at dispatch.
 `--resume` is the one case where a scheduler directive shadows a real `claude` flag.
@@ -186,6 +187,7 @@ When it lands, `worktree` runs the job in `~/.windowsill/worktrees/<id>-<name>` 
 A rate limit requeues a job for free and resumes its conversation, but treat that as a safety net, not a plan.
 Resuming re-pays for the whole conversation: past ~150k of context a single turn has been measured at 15% of a window, so a job resumed across three windows costs more than three jobs doing a third each.
 Resume-on-limit is for the job that overran by ten minutes, not the one that was always going to take twelve hours.
+If the run only needs closing off after a limit (a log entry written, a summary sent), `--wrap-up-on-limit <file>` swaps the resume for a fresh, short conversation running that file's text: a few percent of the next window instead of re-paying for the whole context. It goes at the first tick after the reset, not in the next window's tail, and only once: a wrap-up that itself hits a limit resumes as usual.
 Split long work with `--hold-jid`, and see [`examples/03-long-refactor.md`](examples/03-long-refactor.md) for writing a body that survives a restart.
 For scale, a job whose Δ% reads 40% is not a job, it is a project.
 
@@ -207,11 +209,15 @@ At `--at`, the scheduler spawns a throwaway anchor that opens the window and sto
 lead            = "30m"   # how much of window one to spend first, expressed as time
 min_pct_free    = 20      # below this, defer rather than start a run that cannot finish
 deadline_margin = "20m"   # this close to --before, stop waiting and dispatch
+min_run         = "0m"    # floor under any lead: never start with less than this before the reset
+tick            = "15m"   # the gap between ticks (the cron line), which min_run is measured against
 ```
 
 `lead` is the only number worth tuning, and it is a **quota budget** that happens to be measured in minutes. On a Pro plan this queue's own ledger puts the median burn at 2.76 %/min, i.e. about **36 minutes** to spend a whole window — so 30m spends most of one. The errors are not symmetric: too long only costs waiting (a rate-limit requeue consumes no `--retry` and resumes the same conversation), while too short wastes quota permanently. Err long. A Max plan buys more tokens per window at the same wall-clock length, so it needs a **longer** lead, not a shorter one. Measured over 12 runs; to set your own, divide 100 by your observed %/min.
 
 A fixed lead assumes the window is empty when the tail starts. If something else has already spent part of it, give the lead as a burn rate instead: `lead = "1%/min"` (or `--warm-lead 1%/min`) starts the job as many minutes before the reset as there are percent free at that tick, read from the same live probe as `min_pct_free`. Use your observed %/min, as above.
+
+A rate lead gets short when little is free, and a lead under one tick can fall between two ticks and miss the tail altogether. `min_run` is a floor under it: a tick dispatches the job if waiting for the next tick would leave less than `min_run` before the reset, so the run gets between `min_run` and `min_run + tick`. With `min_run = "15m"`, the effective lead is never under 30 minutes.
 
 `--warm` cannot be combined with `--window fresh` — warming waits for the tail of an open window and `fresh` waits for there being no window at all, so the pair would defer on every tick forever. `ccsub` refuses it at submit. A warm job has no use for `fresh` regardless: the window it crosses into is empty by construction.
 

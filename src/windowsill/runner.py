@@ -667,6 +667,17 @@ SYSTEM_PROMPT_REEXEC = (
 )
 
 
+#: Used instead of :data:`SYSTEM_PROMPT_REEXEC` when ``--wrap-up-on-limit``
+#: has swapped the job's body for its wrap-up body: the previous attempt ran
+#: out of window, and this run only closes it off, cheaply.
+SYSTEM_PROMPT_WRAPUP = (
+    "This is attempt {attempt} of this job, a wrap-up. The previous attempt "
+    "ended: {outcome}, before it could finish. This session has none of its "
+    "history; `{journal}` has what it did. Do not resume its work: close it "
+    "off as the prompt says, in as few turns as you can, and stop."
+)
+
+
 @dataclass(frozen=True)
 class SystemPromptPlan:
     """What :func:`resolve_system_prompt` decided to inject for one run.
@@ -704,6 +715,7 @@ def resolve_system_prompt(
     is_anchor: bool,
     prior_runs: Sequence[Mapping[str, Any]],
     resume_id: str | None,
+    wrapping_up: bool = False,
 ) -> SystemPromptPlan:
     """Resolve the default appended system prompt for one dispatch.
 
@@ -735,7 +747,10 @@ def resolve_system_prompt(
     ``resume_id`` is ``None``, :data:`SYSTEM_PROMPT_REEXEC` (naming the
     attempt number and the previous attempt's outcome). The re-execution
     line is gated on ``[prompt].journal`` too: it tells the agent to go
-    read the journal, which presupposes one is being kept.
+    read the journal, which presupposes one is being kept. A
+    ``wrapping_up`` dispatch (``--wrap-up-on-limit`` swapped its body in)
+    gets :data:`SYSTEM_PROMPT_WRAPUP` instead: "continue from Next" is
+    exactly what a wrap-up must not do.
 
     ``add_dir`` is the job dir itself whenever the resolved text is
     non-empty and ``[prompt].journal`` is on (covers both the built-in text
@@ -764,7 +779,7 @@ def resolve_system_prompt(
         if prior_runs and resume_id is None:
             prior_outcome = prior_runs[-1].get("outcome") or "unknown"
             parts.append(
-                SYSTEM_PROMPT_REEXEC.format(
+                (SYSTEM_PROMPT_WRAPUP if wrapping_up else SYSTEM_PROMPT_REEXEC).format(
                     attempt=len(prior_runs) + 1,
                     outcome=prior_outcome,
                     journal=journal_path,
@@ -888,7 +903,9 @@ def _requeue_after_limit(
 
     Unless ``--no-resume-on-limit``, the requeued job carries the conversation
     it got as far as, with :data:`RESUME_ON_LIMIT_BODY` as its continuation
-    body. The original submission survives on disk as ``job.md`` either way.
+    body. With ``--wrap-up-on-limit`` it instead gets that file's text as a
+    fresh body (once; ``wrapping_up`` records it), and the warm gate lets it
+    go at the first tick after the reset rather than in the next window's tail. The original submission survives on disk as ``job.md`` either way.
     Resuming re-pays for the whole conversation, so a job resumed across
     several windows costs more than the same work split into jobs; this is a
     safety net for a job that overran, not a plan (README, "Scope a job to
@@ -898,7 +915,12 @@ def _requeue_after_limit(
     db.update_sched(database, blocked_until=blocked_until, blocked_reason=f"rate limit ({signal.source}: {signal.detail})")
 
     fields: dict[str, Any] = dict(state="ready", pid=None, conversation_id=conversation_id)
-    if conversation_id and not job["no_resume_on_limit"]:
+    if job.get("wrapup_body") and not job.get("wrapping_up"):
+        # --wrap-up-on-limit: a fresh, small conversation that closes the
+        # attempt off, instead of re-paying for the whole one. Only once: a
+        # wrap-up that itself hits a limit resumes, as its context is small.
+        fields.update(body=job["wrapup_body"], resume_id=None, wrapping_up=1)
+    elif conversation_id and not job["no_resume_on_limit"]:
         fields["resume_id"] = conversation_id
         fields["body"] = RESUME_ON_LIMIT_BODY
     db.update_job(database, job["id"], **fields)
@@ -1216,6 +1238,7 @@ def run_job(
         is_anchor=bool(job.get("is_anchor")),
         prior_runs=db.list_runs(database, job_id=job_id),
         resume_id=job.get("resume_id"),
+        wrapping_up=bool(job.get("wrapping_up")),
     )
 
     argv = build_argv(

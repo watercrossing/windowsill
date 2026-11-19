@@ -1482,6 +1482,37 @@ def test_no_resume_on_limit_keeps_the_original_body(tmp_path: Path) -> None:
     assert job["state"] == "ready"
 
 
+def test_wrap_up_on_limit_swaps_the_body_once(tmp_path: Path) -> None:
+    """--wrap-up-on-limit: the first limit requeues a fresh conversation with
+    the wrap-up body; a limit during the wrap-up resumes it as usual."""
+    conn = db.connect(tmp_path / "windowsill.db")
+    job_id = db.insert_job(
+        conn,
+        name="nightly-lint",
+        state="running",
+        submitted_at="2026-07-21T00:00:00Z",
+        cwd=str(tmp_path),
+        body="please lint the repo",
+        passthrough=[],
+        wrapup_body="write up where you got to",
+    )
+
+    _run(conn, job_id, tmp_path, script=RATE_LIMITED_SCRIPT, probe=FakeProbe(_reading(99, None)))
+
+    job = db.get_job(conn, job_id)
+    assert job["body"] == "write up where you got to"
+    assert job["resume_id"] is None
+    assert job["wrapping_up"] == 1
+    assert job["state"] == "ready"
+
+    db.update_job(conn, job_id, state="running")
+    _run(conn, job_id, tmp_path, script=RATE_LIMITED_SCRIPT, probe=FakeProbe(_reading(99, None)))
+
+    job = db.get_job(conn, job_id)
+    assert job["body"] == runner.RESUME_ON_LIMIT_BODY
+    assert job["resume_id"] is not None
+
+
 def test_failed_run_with_retries_left_requeues(tmp_path: Path) -> None:
     conn = db.connect(tmp_path / "windowsill.db")
     job_id = db.insert_job(
@@ -1925,7 +1956,7 @@ def test_system_prompt_byte_budget() -> None:
     always_on = runner.SYSTEM_PROMPT_BASE + runner.SYSTEM_PROMPT_JOURNAL
     assert len(always_on) < 1200, f"the always-injected prompt has grown to {len(always_on)} bytes"
 
-    worst_case = always_on + runner.SYSTEM_PROMPT_REEXEC
+    worst_case = always_on + max(runner.SYSTEM_PROMPT_REEXEC, runner.SYSTEM_PROMPT_WRAPUP, key=len)
     assert len(worst_case) < 1500, f"the fully-expanded prompt has grown to {len(worst_case)} bytes"
 
 
@@ -2207,6 +2238,22 @@ def test_resolve_system_prompt_reexec_line_when_prior_run_and_no_resume(tmp_path
     assert "timeout" in plan.text
     assert str(tmp_path / "journal.md") in plan.text
     assert "Do not start over" in plan.text
+
+
+def test_resolve_system_prompt_wrap_up_line_replaces_the_reexec_line(tmp_path: Path) -> None:
+    plan = runner.resolve_system_prompt(
+        [],
+        config={},
+        job_dir=tmp_path,
+        is_anchor=False,
+        prior_runs=[{"id": 1, "outcome": "rate_limited"}],
+        resume_id=None,
+        wrapping_up=True,
+    )
+    assert "This is attempt 2 of this job, a wrap-up" in plan.text
+    assert "rate_limited" in plan.text
+    assert "Do not resume its work" in plan.text
+    assert "continue from Next" not in plan.text
 
 
 def test_resolve_system_prompt_no_reexec_line_when_resuming(tmp_path: Path) -> None:

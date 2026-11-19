@@ -72,7 +72,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   pid           INTEGER, exit_code INTEGER,
   warm          INTEGER NOT NULL DEFAULT 0,  -- --warm: open the window early, run in its tail
   warm_lead     TEXT,                 -- per-job override of [warm].lead
-  warmed_by     INTEGER REFERENCES jobs(id)  -- the anchor we spawned to open the window
+  warmed_by     INTEGER REFERENCES jobs(id),  -- the anchor we spawned to open the window
+  wrapup_body   TEXT,                 -- --wrap-up-on-limit: the body a rate-limit requeue runs instead of resuming
+  wrapping_up   INTEGER NOT NULL DEFAULT 0  -- 1 once a rate limit has swapped that body in
 );
 
 CREATE TABLE IF NOT EXISTS runs (      -- one row per execution attempt
@@ -144,6 +146,8 @@ ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "warm": "INTEGER NOT NULL DEFAULT 0",
         "warm_lead": "TEXT",
         "warmed_by": "INTEGER REFERENCES jobs(id)",
+        "wrapup_body": "TEXT",
+        "wrapping_up": "INTEGER NOT NULL DEFAULT 0",
     },
     "runs": {"permission_denials": "INTEGER", "summary": "TEXT"},
 }
@@ -302,6 +306,8 @@ def insert_job(
     warm: bool | int = 0,
     warm_lead: str | None = None,
     warmed_by: int | None = None,
+    wrapup_body: str | None = None,
+    wrapping_up: bool | int = 0,
 ) -> int:
     """Insert a row into ``jobs``, return its (new, monotonic) id."""
     record = _encode_job_fields(
@@ -337,6 +343,8 @@ def insert_job(
             warm=int(bool(warm)),
             warm_lead=warm_lead,
             warmed_by=warmed_by,
+            wrapup_body=wrapup_body,
+            wrapping_up=int(bool(wrapping_up)),
         )
     )
     return database["jobs"].insert(record).last_pk  # type: ignore[return-value]

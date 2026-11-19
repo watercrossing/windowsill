@@ -58,6 +58,7 @@ VALUE_DIRECTIVES: frozenset[str] = frozenset(
         "--notify",
         "--timeout",
         "--warm-lead",
+        "--wrap-up-on-limit",
     }
 )
 
@@ -110,6 +111,11 @@ class Directives:
     # job retry something it never ran.
     warm: bool = False
     warm_lead: str | None = None
+    # A file (relative to the job's cwd, read at submit) whose text replaces
+    # the body when a rate limit requeues the job: a short, fresh-context
+    # wrap-up run instead of resuming the whole conversation. Exclusive with
+    # `--no-resume-on-limit`.
+    wrap_up_on_limit: str | None = None
 
 
 @dataclass

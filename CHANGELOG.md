@@ -17,6 +17,13 @@
   the tail then starts as many minutes before the reset as the window has
   percent free at that tick, so a part-spent window gets a shorter run and an
   empty one gets all of it.
+- **`[warm].min_run`**, a floor under any warm lead: a tick dispatches a
+  warm job if waiting for the next tick (`[warm].tick`, 15m) would leave it
+  under `min_run` before the reset. Off (`0m`) by default.
+- **`--wrap-up-on-limit <file>`**: on a rate limit, requeue with that file's
+  text in a fresh conversation instead of resuming the whole one, dispatched
+  right after the reset rather than in the next window's tail. Once per job;
+  the system prompt tells the run it is a wrap-up, not a continuation.
 - **A warm job no longer expires waiting for its tail.** Within
   `[warm].deadline_margin` (default 20m) of its `--before`, a warm job
   dispatches regardless of the tail, `min_pct_free`, or whether a window is
