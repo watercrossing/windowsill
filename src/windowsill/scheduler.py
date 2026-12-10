@@ -557,6 +557,32 @@ def _deadline_close(job: Mapping[str, Any], now_dt: datetime, config: Mapping[st
     return now_dt >= _parse_dt(job["before_time"]) - timedelta(seconds=margin)
 
 
+def _weekly_reset(probed: "usage.ParsedUsage | None", row: Mapping[str, Any]) -> datetime | None:
+    """The weekly (all models) reset: the live reading's, else the ledger row's."""
+    if probed is not None and probed.weekly_reset_at is not None:
+        return probed.weekly_reset_at
+    value = row.get("weekly_reset_at")
+    try:
+        return _parse_dt(value) if value else None
+    except ValueError:
+        return None
+
+
+def tail_target(reset_at: datetime, weekly_reset_at: datetime | None, now_dt: datetime) -> tuple[datetime, bool]:
+    """The reset a warm job's tail is aimed at, and whether it is the weekly one.
+
+    Normally the window's own ``reset_at``. But a window open across the
+    weekly reset has two ends: whatever is left of the week's quota is gone
+    at the weekly reset, before the window ends. So whichever comes first is
+    the deadline, and the tail is measured back from it. A weekly reset
+    already in the past is a stale reading and is ignored; one at or after
+    the window's end changes nothing.
+    """
+    if weekly_reset_at is not None and now_dt < weekly_reset_at < reset_at:
+        return weekly_reset_at, True
+    return reset_at, False
+
+
 def warm_gate(
     database: sqlite_utils.Database,
     result: TickResult,
@@ -574,7 +600,9 @@ def warm_gate(
 
     Returns ``True`` only for the one case that is worth a dispatch: a
     window is open, ``now`` has reached ``reset_at - lead``, and enough of
-    that window is still unspent to be worth crossing the reset for. Every
+    that window is still unspent to be worth crossing the reset for. If the
+    weekly reset falls inside the window, the tail is aimed at that instead
+    (:func:`tail_target`): whichever reset comes first is the deadline. Every
     other answer defers the job and records why; none of them is terminal.
 
     This is a gate on top of the existing ones, never instead of them --
@@ -616,14 +644,21 @@ def warm_gate(
     # A rate lead (`1%/min`) is a function of that reading; with no reading
     # it is `None` and falls to the "usage is unknown" defer below.
     lead = warm_lead_seconds(job, config, pct_free=None if pct_used is None else 100 - float(pct_used))
+    target, weekly = tail_target(_parse_dt(row["reset_at"]), _weekly_reset(probed, row), now_dt)
     if lead is not None:
         lead = max(lead, warm_floor_seconds(config))
-        tail_start = _parse_dt(row["reset_at"]) - timedelta(seconds=lead)
+        tail_start = target - timedelta(seconds=lead)
         if now_dt < tail_start:
-            _warm_defer(database, result, job, now_str, f"waiting for the window tail at {tail_start.isoformat()}")
+            what = "the tail before the weekly reset" if weekly else "the window tail"
+            _warm_defer(database, result, job, now_str, f"waiting for {what} at {tail_start.isoformat()}")
             return False
 
-    min_pct_free = int(_setting(config, "warm", "min_pct_free"))
+    # The last tail before the weekly reset has its own floor, 0 by default:
+    # whatever is left of the week is lost at the reset anyway, so a nearly
+    # spent window is still worth starting into.
+    floor_key = "weekly_min_pct_free" if weekly else "min_pct_free"
+    floor = _setting(config, "warm", floor_key)
+    min_pct_free = int(floor if floor is not None else config_mod.DEFAULTS["warm"][floor_key])
     if pct_used is None:
         _warm_defer(database, result, job, now_str, "window usage is unknown; not spending the tail blind")
         return False
@@ -632,7 +667,7 @@ def warm_gate(
         # Not a failure and not a skip. The window got eaten by something
         # else, so there is no tail left to burn -- and starting a long job
         # one minute before a rate limit is worse than starting it late.
-        _warm_defer(database, result, job, now_str, f"only {free}% of the window free, under [warm].min_pct_free ({min_pct_free})")
+        _warm_defer(database, result, job, now_str, f"only {free}% of the window free, under [warm].{floor_key} ({min_pct_free})")
         return False
     return True
 

@@ -17,6 +17,10 @@
   the tail then starts as many minutes before the reset as the window has
   percent free at that tick, so a part-spent window gets a shorter run and an
   empty one gets all of it.
+- **A warm job respects the weekly reset.** When the weekly (all models)
+  reset falls before the open window's reset, the tail is aimed at the weekly
+  reset, so the week's leftover quota is spent before it expires. That tail
+  uses `[warm].weekly_min_pct_free` (default 0) instead of `min_pct_free`.
 - **`[warm].min_run`**, a floor under any warm lead: a tick dispatches a
   warm job if waiting for the next tick (`[warm].tick`, 15m) would leave it
   under `min_run` before the reset. Off (`0m`) by default.

@@ -70,6 +70,11 @@ DEFAULTS: dict[str, Any] = {
     # job is better off waiting for a window of its own than starting one
     # minute of work before a rate limit.
     #
+    # `weekly_min_pct_free` replaces `min_pct_free` for the tail aimed at the
+    # weekly reset (when that falls inside the open window). It defaults to 0:
+    # the week's leftover quota is lost at the reset, so there is nothing to
+    # save by waiting.
+    #
     # `deadline_margin` overrides both: a warm job with a `--before` stops
     # waiting once `now` is this close to the deadline and dispatches, rather
     # than expiring while it waits for a tail that lands too late (a rate lead
@@ -82,6 +87,7 @@ DEFAULTS: dict[str, Any] = {
     "warm": {
         "lead": "30m",
         "min_pct_free": 20,
+        "weekly_min_pct_free": 0,
         "deadline_margin": "20m",
         # `min_run` is a floor under any lead, fixed or rate: a job goes on
         # the last tick that still leaves it at least this long before the

@@ -89,8 +89,9 @@ class ProbeSpy:
     ever invoked.
     """
 
-    def __init__(self, *, open_until: str | None, pct_used: int | None = None) -> None:
+    def __init__(self, *, open_until: str | None, pct_used: int | None = None, weekly_reset: str | None = None) -> None:
         self.reset_at = datetime.fromisoformat(open_until) if open_until else None
+        self.weekly_reset_at = datetime.fromisoformat(weekly_reset) if weekly_reset else None
         # scheduler.warm_gate cares how *full* an open window is, not just
         # that it is open, so the percentage is settable. Left alone it
         # keeps the reading the rest of the suite was written against.
@@ -99,7 +100,7 @@ class ProbeSpy:
 
     def __call__(self) -> usage.ParsedUsage:
         self.calls += 1
-        return usage.ParsedUsage(pct_used=self.pct_used, reset_at=self.reset_at)
+        return usage.ParsedUsage(pct_used=self.pct_used, reset_at=self.reset_at, weekly_reset_at=self.weekly_reset_at)
 
 
 def exploding_probe() -> usage.ParsedUsage:
@@ -1125,6 +1126,106 @@ def test_min_pct_free_is_read_from_config(tmp_path: Path) -> None:
     )
 
     assert result.dispatched == [job_id]  # 5% free clears a 5% floor
+
+
+def test_warm_job_aims_its_tail_at_a_weekly_reset_inside_the_window(tmp_path: Path) -> None:
+    """The window runs to 22:00 but the week resets at 18:00: what is left of
+    the week's quota is gone at 18:00, so the tail is 30m before that."""
+    conn = make_db(tmp_path)
+    job_id = add_job(conn, name="nightly", state="ready", warm=True)
+
+    result = scheduler.tick(
+        conn,
+        root=tmp_path,
+        config=cfg(1),
+        now=NOW,
+        spawn_run=SpawnSpy(),
+        probe=ProbeSpy(open_until=FUTURE, weekly_reset="2026-07-21T18:00:00Z"),
+    )
+
+    assert result.deferred == [job_id]
+    assert warm_events(conn, job_id) == ["waiting for the tail before the weekly reset at 2026-07-21T17:30:00+00:00"]
+
+
+def test_warm_job_dispatches_in_the_tail_before_a_weekly_reset(tmp_path: Path) -> None:
+    conn = make_db(tmp_path)
+    job_id = add_job(conn, name="nightly", state="ready", warm=True)
+    spawn = SpawnSpy()
+
+    result = scheduler.tick(
+        conn,
+        root=tmp_path,
+        config=cfg(1),
+        now=NOW,
+        spawn_run=spawn,
+        probe=ProbeSpy(open_until=FUTURE, pct_used=PLENTY_FREE, weekly_reset=TAIL_RESET),
+    )
+
+    assert result.dispatched == [job_id]
+    assert spawn.ids == [job_id]
+
+
+def test_a_weekly_reset_after_the_window_changes_nothing(tmp_path: Path) -> None:
+    conn = make_db(tmp_path)
+    job_id = add_job(conn, name="nightly", state="ready", warm=True)
+
+    scheduler.tick(
+        conn,
+        root=tmp_path,
+        config=cfg(1),
+        now=NOW,
+        spawn_run=SpawnSpy(),
+        probe=ProbeSpy(open_until=FUTURE, weekly_reset="2026-07-24T09:00:00Z"),
+    )
+
+    assert warm_events(conn, job_id) == ["waiting for the window tail at 2026-07-21T21:30:00+00:00"]
+
+
+def test_the_tail_before_a_weekly_reset_starts_into_a_nearly_spent_window(tmp_path: Path) -> None:
+    """The week's leftover quota is lost at the reset, so `min_pct_free` does
+    not hold the job back; `weekly_min_pct_free` (0) applies instead."""
+    conn = make_db(tmp_path)
+    job_id = add_job(conn, name="nightly", state="ready", warm=True)
+
+    result = scheduler.tick(
+        conn,
+        root=tmp_path,
+        config=cfg(1),
+        now=NOW,
+        spawn_run=SpawnSpy(),
+        probe=ProbeSpy(open_until=FUTURE, pct_used=NEARLY_SPENT, weekly_reset=TAIL_RESET),
+    )
+
+    assert result.dispatched == [job_id]
+
+
+def test_weekly_min_pct_free_is_read_from_config(tmp_path: Path) -> None:
+    conn = make_db(tmp_path)
+    job_id = add_job(conn, name="nightly", state="ready", warm=True)
+    config = {"queue": {"max_parallel": 1}, "warm": {"weekly_min_pct_free": 10}}
+
+    result = scheduler.tick(
+        conn,
+        root=tmp_path,
+        config=config,
+        now=NOW,
+        spawn_run=SpawnSpy(),
+        probe=ProbeSpy(open_until=FUTURE, pct_used=NEARLY_SPENT, weekly_reset=TAIL_RESET),
+    )
+
+    assert result.deferred == [job_id]
+    assert warm_events(conn, job_id) == ["only 5% of the window free, under [warm].weekly_min_pct_free (10)"]
+
+
+def test_tail_target_picks_whichever_reset_comes_first() -> None:
+    now = datetime.fromisoformat(NOW)
+    window_end = datetime.fromisoformat(FUTURE)
+    weekly = datetime.fromisoformat("2026-07-21T18:00:00Z")
+    assert scheduler.tail_target(window_end, weekly, now) == (weekly, True)
+    assert scheduler.tail_target(window_end, None, now) == (window_end, False)
+    # a weekly reset already past is a stale reading, not a deadline
+    assert scheduler.tail_target(window_end, datetime.fromisoformat(PAST), now) == (window_end, False)
+    assert scheduler.tail_target(window_end, window_end, now) == (window_end, False)
 
 
 #: Ten minutes after NOW: inside the default 20m `[warm].deadline_margin`.

@@ -208,12 +208,15 @@ At `--at`, the scheduler spawns a throwaway anchor that opens the window and sto
 [warm]
 lead            = "30m"   # how much of window one to spend first, expressed as time
 min_pct_free    = 20      # below this, defer rather than start a run that cannot finish
+weekly_min_pct_free = 0   # the same, for the last tail before the weekly reset
 deadline_margin = "20m"   # this close to --before, stop waiting and dispatch
 min_run         = "0m"    # floor under any lead: never start with less than this before the reset
 tick            = "15m"   # the gap between ticks (the cron line), which min_run is measured against
 ```
 
 `lead` is the only number worth tuning, and it is a **quota budget** that happens to be measured in minutes. On a Pro plan this queue's own ledger puts the median burn at 2.76 %/min, i.e. about **36 minutes** to spend a whole window — so 30m spends most of one. The errors are not symmetric: too long only costs waiting (a rate-limit requeue consumes no `--retry` and resumes the same conversation), while too short wastes quota permanently. Err long. A Max plan buys more tokens per window at the same wall-clock length, so it needs a **longer** lead, not a shorter one. Measured over 12 runs; to set your own, divide 100 by your observed %/min.
+
+If the weekly reset falls inside the open window, the tail is measured back from the weekly reset instead: whatever is left of the week's quota is gone at that moment, so whichever of the two resets comes first is the one the job aims at. The weekly reset time is the `Current week (all models)` line of the same `/usage` probe. That last tail before the weekly reset uses `weekly_min_pct_free` (default 0) instead of `min_pct_free`: the week's leftover quota is lost at the reset, so a nearly spent window is still worth starting into.
 
 A fixed lead assumes the window is empty when the tail starts. If something else has already spent part of it, give the lead as a burn rate instead: `lead = "1%/min"` (or `--warm-lead 1%/min`) starts the job as many minutes before the reset as there are percent free at that tick, read from the same live probe as `min_pct_free`. Use your observed %/min, as above.
 
